@@ -1,0 +1,83 @@
+# Push log: records every push to main in the "Change log" issue, and flags pushes that did not come from a merged pull request.
+# Who pushed comes from GitHub's own record of the signed-in account (github.actor), which cannot be set by the commit author.
+name: Push log
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: read
+
+jobs:
+  log:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const p = context.payload;
+            const actor = context.actor;
+            const when = new Date().toISOString().replace('T', ' ').slice(0, 16) + ' UTC';
+            const sha = p.after;
+
+            // Which merged PR (if any) brought this commit to main?
+            const { data: prs } = await github.rest.repos.listPullRequestsAssociatedWithCommit({ owner, repo, commit_sha: sha });
+            const pr = prs.find(x => x.merged_at && x.base.ref === 'main');
+
+            // Files changed in this push
+            let files = [];
+            if (p.before && !/^0+$/.test(p.before)) {
+              const { data: cmp } = await github.rest.repos.compareCommitsWithBasehead({ owner, repo, basehead: `${p.before}...${p.after}` });
+              files = (cmp.files || []).map(f => `${f.status} \`${f.filename}\``);
+            }
+            const commits = (p.commits || []).map(c => `- [\`${c.id.slice(0, 7)}\`](${c.url}) ${c.message.split('\n')[0]} (author: ${c.author.username || c.author.name})`);
+            const shown = files.slice(0, 40);
+            const more = files.length > shown.length ? `\n- …and ${files.length - shown.length} more` : '';
+            const via = pr ? `PR [#${pr.number}](${pr.html_url}) "${pr.title}", merged by @${pr.merged_by ? pr.merged_by.login : actor}` : '**direct push (no pull request)**';
+
+            const entry = [
+              `### ${when} · pushed by @${actor}`,
+              `**Via:** ${via}`,
+              `**Range:** [${(p.before || '').slice(0, 7)}…${sha.slice(0, 7)}](${p.compare})`,
+              '',
+              '**Commits**', ...(commits.length ? commits : ['- (none listed)']),
+              '',
+              `<details><summary>Files changed (${files.length})</summary>\n\n${shown.map(f => '- ' + f).join('\n')}${more}\n</details>`,
+            ].join('\n');
+
+            // Find or create the single "Change log" issue and add the entry
+            const findOrCreate = async (title, label, body) => {
+              const { data: found } = await github.rest.issues.listForRepo({ owner, repo, labels: label, state: 'all', per_page: 100 });
+              const hit = found.find(i => i.title === title);
+              if (hit) return hit.number;
+              try { await github.rest.issues.createLabel({ owner, repo, name: label, color: label === 'change-log' ? '0e8a16' : 'd93f0b' }); } catch {}
+              const { data: created } = await github.rest.issues.create({ owner, repo, title, labels: [label], body });
+              return created.number;
+            };
+            const logNo = await findOrCreate('Change log (automatic)', 'change-log',
+              'Every push to `main` is recorded here automatically by `.github/workflows/push-log.yml`. Do not close or edit this issue.');
+            await github.rest.issues.createComment({ owner, repo, issue_number: logNo, body: entry });
+
+            // Direct pushes: open a reminder issue that tags the person, so mistakes are caught and fixed
+            if (!pr) {
+              const { data: warn } = await github.rest.issues.create({
+                owner, repo,
+                title: `Direct push to main by @${actor} (${sha.slice(0, 7)})`,
+                labels: ['direct-push'],
+                body: [
+                  `@${actor} this change went to \`main\` without a pull request.`,
+                  '',
+                  'Our rule (see CONTRIBUTING.md): every change goes through a pull request, so there is a record of what changed, why, and who reviewed it.',
+                  '',
+                  'Next time: create a branch, push it, and open a pull request into `main`.',
+                  `If this was a mistake that needs undoing, reply here and an owner will help. Details: ${p.compare}`,
+                ].join('\n'),
+              }).catch(async () => {
+                try { await github.rest.issues.createLabel({ owner, repo, name: 'direct-push', color: 'd93f0b' }); } catch {}
+                return github.rest.issues.create({ owner, repo, title: `Direct push to main by @${actor} (${sha.slice(0, 7)})`, labels: ['direct-push'], body: `@${actor} this change went to main without a pull request. See CONTRIBUTING.md. Details: ${p.compare}` });
+              });
+              core.notice(`Direct push by ${actor}; reminder issue opened.`);
+            }

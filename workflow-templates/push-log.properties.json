@@ -1,0 +1,1 @@
+﻿{ "name": "Push log", "description": "Records every push to main in a Change log issue and flags pushes made without a pull request.", "iconName": "octicon-history", "categories": ["Automation"] }
