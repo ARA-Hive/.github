@@ -22,10 +22,43 @@ jobs:
             const actor = context.actor;
             const when = new Date().toISOString().replace('T', ' ').slice(0, 16) + ' UTC';
             const sha = p.after;
+            // CONFIGURE: owners of the upstream repo(s) this repo may sync from via GitHub's "Sync fork" button.
+            // Leave as is for repos that are not forks; they simply never match.
+            const UPSTREAM_OWNERS = ['ARA-Resources', 'ARA-Hive'];
 
             // Which merged PR (if any) brought this commit to main?
-            const { data: prs } = await github.rest.repos.listPullRequestsAssociatedWithCommit({ owner, repo, commit_sha: sha });
-            const pr = prs.find(x => x.merged_at && x.base.ref === 'main');
+            // GitHub can take a few seconds to link a fresh merge commit to its PR (that lag caused false
+            // "direct push" warnings). Retry for up to ~60s, then fall back to the PR number in the merge
+            // message ("Merge pull request #N ...") and confirm it was merged into main.
+            let pr = null;
+            for (let attempt = 0; attempt < 6 && !pr; attempt++) {
+              if (attempt) await new Promise(r => setTimeout(r, 10000));
+              const { data: prs } = await github.rest.repos.listPullRequestsAssociatedWithCommit({ owner, repo, commit_sha: sha });
+              pr = prs.find(x => x.merged_at && x.base.ref === 'main') || null;
+            }
+            if (!pr) {
+              const m = ((p.head_commit && p.head_commit.message) || '').match(/^Merge pull request #(\d+)/);
+              if (m) {
+                // N may be an upstream PR number (or an issue) that does not exist here: a 404 just means "not found"
+                try {
+                  const { data: cand } = await github.rest.pulls.get({ owner, repo, pull_number: Number(m[1]) });
+                  if (cand.merged_at && cand.base.ref === 'main' && cand.merge_commit_sha === sha) pr = cand;
+                } catch {}
+              }
+            }
+
+            // "Sync fork" from upstream: GitHub's own merge of the upstream repo into this fork's main, so no PR exists here.
+            // GitHub signs these itself (committer web-flow, verified), so a pusher can't fake one from a laptop,
+            // and a web-UI edit has only 1 parent. Only a verified 2-parent web-flow merge from an upstream owner is skipped.
+            let sync = false;
+            if (!pr) {
+              const { data: c } = await github.rest.repos.getCommit({ owner, repo, ref: sha });
+              const msg = (c.commit && c.commit.message) || '';
+              sync = !!(c.committer && c.committer.login === 'web-flow')
+                && !!(c.commit.verification && c.commit.verification.verified === true)
+                && (c.parents || []).length === 2
+                && new RegExp('^Merge pull request #\\d+ from (' + UPSTREAM_OWNERS.join('|') + ')/').test(msg);
+            }
 
             // Files changed in this push
             let files = [];
@@ -36,7 +69,7 @@ jobs:
             const commits = (p.commits || []).map(c => `- [\`${c.id.slice(0, 7)}\`](${c.url}) ${c.message.split('\n')[0]} (author: ${c.author.username || c.author.name})`);
             const shown = files.slice(0, 40);
             const more = files.length > shown.length ? `\n- …and ${files.length - shown.length} more` : '';
-            const via = pr ? `PR [#${pr.number}](${pr.html_url}) "${pr.title}", merged by @${pr.merged_by ? pr.merged_by.login : actor}` : '**direct push (no pull request)**';
+            const via = pr ? `PR [#${pr.number}](${pr.html_url}) "${pr.title}", merged by @${pr.merged_by ? pr.merged_by.login : actor}` : sync ? '**Sync fork from upstream (no direct push)**' : '**direct push (no pull request)**';
 
             const entry = [
               `### ${when} · pushed by @${actor}`,
@@ -62,7 +95,7 @@ jobs:
             await github.rest.issues.createComment({ owner, repo, issue_number: logNo, body: entry });
 
             // Direct pushes: open a reminder issue that tags the person, so mistakes are caught and fixed
-            if (!pr) {
+            if (!pr && !sync) {
               const { data: warn } = await github.rest.issues.create({
                 owner, repo,
                 title: `Direct push to main by @${actor} (${sha.slice(0, 7)})`,
